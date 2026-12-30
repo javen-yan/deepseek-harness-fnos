@@ -9,14 +9,16 @@ on:
         description: "Override @deepseek-ai/dsh version. Leave empty to use npm latest."
         required: false
         type: string
-      dshmarket_version:
-        description: "Override dshmarket version. Leave empty to use npm latest."
+      auto_merge:
+        description: "Automatically squash-merge into main when runtime smoke passes (requires AUTO_MERGE_TOKEN secret)."
         required: false
-        type: string
+        default: true
+        type: boolean
 
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 concurrency:
   group: upstream-update
@@ -25,6 +27,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -40,22 +43,14 @@ jobs:
         run: |
           set -euo pipefail
           CURRENT="$(node -p "require('./app/package.json').dependencies['@deepseek-ai/dsh']")"
-          CURRENT_DSHMARKET="$(node -p "require('./app/package.json').dependencies.dshmarket")"
           CURRENT_APP_VERSION="$(node -p "require('./app/package.json').version")"
           if [ -n "${{ inputs.dsh_version }}" ]; then
             LATEST="${{ inputs.dsh_version }}"
           else
             LATEST="$(npm view @deepseek-ai/dsh version)"
           fi
-          if [ -n "${{ inputs.dshmarket_version }}" ]; then
-            LATEST_DSHMARKET="${{ inputs.dshmarket_version }}"
-          else
-            LATEST_DSHMARKET="$(npm view dshmarket version)"
-          fi
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
-          echo "current_dshmarket=$CURRENT_DSHMARKET" >> "$GITHUB_OUTPUT"
-          echo "latest_dshmarket=$LATEST_DSHMARKET" >> "$GITHUB_OUTPUT"
           echo "current_app_version=$CURRENT_APP_VERSION" >> "$GITHUB_OUTPUT"
           CURRENT_APP_UPSTREAM="${CURRENT_APP_VERSION%-*}"
           CURRENT_APP_REVISION="${CURRENT_APP_VERSION##*-}"
@@ -72,7 +67,7 @@ jobs:
             echo "::warning::@deepseek-ai/dsh $LATEST is blocked: $BLOCKED"
             echo "blocked=$BLOCKED" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$BLOCKED" ] || { [ "$CURRENT" = "$LATEST" ] && [ "$CURRENT_DSHMARKET" = "$LATEST_DSHMARKET" ]; }; then
+          if [ -n "$BLOCKED" ] || [ "$CURRENT" = "$LATEST" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -80,43 +75,95 @@ jobs:
 
       - name: Bump package metadata
         if: steps.versions.outputs.changed == 'true'
-        run: node scripts/bump-dsh-version.js "${{ steps.versions.outputs.latest }}" "${{ steps.versions.outputs.latest_dshmarket }}" "${{ steps.versions.outputs.next_app_revision }}"
+        run: node scripts/bump-dsh-version.js "${{ steps.versions.outputs.latest }}" "${{ steps.versions.outputs.next_app_revision }}"
 
-      - name: Refresh package lock
+      - name: Regenerate package lock in build image
         if: steps.versions.outputs.changed == 'true'
-        working-directory: app
-        env:
-          npm_config_registry: https://registry.npmjs.org/
-        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e npm_config_registry=https://registry.npmjs.org/ \
+            -v "$PWD/app:/work" \
+            -w /work \
+            node:24-bookworm \
+            bash -lc 'rm -f package-lock.json && npm install --package-lock-only --ignore-scripts --no-audit --no-fund'
 
-      - name: Create update PR
+      - name: Build and smoke-test runtime
+        id: smoke
+        if: steps.versions.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          if TARGET_ARCH=x64 ./scripts/build-runtime.sh 2>&1 | tee /tmp/upstream-smoke.log; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compose PR body
+        id: pr_body
+        if: steps.versions.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "Automated update for DeepSeek Harness runtime."
+            echo ""
+            echo "- \`@deepseek-ai/dsh\`: \`${{ steps.versions.outputs.current }}\` -> \`${{ steps.versions.outputs.latest }}\`"
+            echo "- fnOS app version: \`${{ steps.versions.outputs.current_app_version }}\` -> \`${{ steps.versions.outputs.next_app_version }}\`"
+            echo ""
+            if [ "${{ steps.smoke.outputs.passed }}" = "true" ]; then
+              echo "### Runtime Smoke Check: PASSED"
+              echo "Built in \`node:24-bookworm\` with hoisted tree assertions, \`profile-bootstrap.mjs\`, \`dsh web\`, and fnOS edge-proxy gzip/token exchange."
+            else
+              echo "### Runtime Smoke Check: FAILED (auto-merge blocked)"
+              echo "Upstream changes broke runtime build or smoke validation. Manual adaptation is required before merging."
+              echo ""
+              echo "<details><summary>Last 80 lines of build-runtime.sh log</summary>"
+              echo ""
+              echo '```text'
+              tail -n 80 /tmp/upstream-smoke.log || true
+              echo '```'
+              echo "</details>"
+            fi
+          } > /tmp/pr-body.md
+
+      - name: Create or update PR
         id: create-pull-request
         if: steps.versions.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
-          branch: bot/update-runtime-${{ steps.versions.outputs.latest }}-dshmarket-${{ steps.versions.outputs.latest_dshmarket }}
-          commit-message: "chore: update DeepSeek Harness runtime packages"
-          title: "chore: update DeepSeek Harness runtime packages"
-          body: |
-            Automated update for DeepSeek Harness runtime packages.
-
-            - `@deepseek-ai/dsh`: `${{ steps.versions.outputs.current }}` -> `${{ steps.versions.outputs.latest }}`
-            - `dshmarket`: `${{ steps.versions.outputs.current_dshmarket }}` -> `${{ steps.versions.outputs.latest_dshmarket }}`
-            - fnOS app version: `${{ steps.versions.outputs.current_app_version }}` -> `${{ steps.versions.outputs.next_app_version }}`
+          token: ${{ secrets.AUTO_MERGE_TOKEN || github.token }}
+          branch: bot/update-runtime
+          delete-branch: true
+          commit-message: "chore: update DeepSeek Harness to ${{ steps.versions.outputs.latest }}"
+          title: "chore: update DeepSeek Harness to ${{ steps.versions.outputs.latest }}"
+          body-path: /tmp/pr-body.md
           labels: |
             dependencies
             automated
 
-      - name: Close superseded update PRs
-        if: steps.versions.outputs.changed == 'true'
+      - name: Auto-merge validated PR
+        if: >-
+          steps.versions.outputs.changed == 'true' &&
+          steps.smoke.outputs.passed == 'true' &&
+          steps.create-pull-request.outputs.pull-request-number != '' &&
+          (github.event_name != 'workflow_dispatch' || inputs.auto_merge != false)
         env:
-          GH_TOKEN: ${{ github.token }}
-          CURRENT_BRANCH: bot/update-runtime-${{ steps.versions.outputs.latest }}-dshmarket-${{ steps.versions.outputs.latest_dshmarket }}
+          AUTO_MERGE_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
+          PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
         run: |
           set -euo pipefail
-          gh pr list --state open --label automated --json number,headRefName \
-            --jq '.[] | select(.headRefName != "'"$CURRENT_BRANCH"'") | .number' \
-            | while read -r pr; do
-                [ -n "$pr" ] || continue
-                gh pr close "$pr" --comment "Superseded by #${{ steps.create-pull-request.outputs.pull-request-number }} ($CURRENT_BRANCH)."
-              done
+          if [ -z "$AUTO_MERGE_TOKEN" ]; then
+            echo "::notice::PR #$PR_NUMBER passed runtime smoke checks, but secrets.AUTO_MERGE_TOKEN is not configured; merge manually or add a Fine-grained PAT as AUTO_MERGE_TOKEN to enable zero-touch auto-merge."
+            exit 0
+          fi
+          GH_TOKEN="$AUTO_MERGE_TOKEN" gh pr merge "$PR_NUMBER" --squash --delete-branch
+
+      - name: Fail job when runtime smoke failed
+        if: steps.versions.outputs.changed == 'true' && steps.smoke.outputs.passed != 'true'
+        run: |
+          echo "::error::Runtime smoke test failed for @deepseek-ai/dsh ${{ steps.versions.outputs.latest }}. Auto-merge was skipped; inspect PR #${{ steps.create-pull-request.outputs.pull-request-number }}."
+          exit 1

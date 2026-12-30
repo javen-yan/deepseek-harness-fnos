@@ -99,12 +99,10 @@ const nodeBin = process.env.NODE_BIN || process.execPath;
 const binDir = process.env.DSH_TOOL_BIN_DIR;
 const dshBin = path.join(runtimeDir, "node_modules", ".bin", "dsh");
 const pnpmBin = path.join(runtimeDir, "node_modules", "pnpm", "bin", "pnpm.mjs");
-const dshmarketPatch = path.join(runtimeDir, "node_modules", "dshmarket", "cordis.patch.yml");
 
 for (const [label, file] of [
   ["dsh", dshBin],
   ["pnpm", pnpmBin],
-  ["dshmarket", dshmarketPatch],
 ]) {
   if (!fs.existsSync(file)) fail(`Runtime is missing ${label}: ${file}`);
 }
@@ -129,12 +127,23 @@ function resolveRuntimeModule(name) {
 const appBootUrl = pathToFileURL(resolveRuntimeModule("@deepseek-ai/dsh-app-boot")).href;
 const appBoot = await import(appBootUrl);
 const {
-  PROFILE_TEMPLATES,
   initProfile,
   readProfileManifest,
   resolveProfileDir,
   writeProfileManifest,
 } = appBoot;
+
+// DSH 0.2.1-rc.2+ moved PROFILE_TEMPLATES out of @deepseek-ai/dsh-app-boot
+// into @deepseek-ai/dsh-official-bundles.
+let PROFILE_TEMPLATES = appBoot.PROFILE_TEMPLATES;
+if (!PROFILE_TEMPLATES) {
+  const officialBundlesUrl = pathToFileURL(resolveRuntimeModule("@deepseek-ai/dsh-official-bundles")).href;
+  const officialBundles = await import(officialBundlesUrl);
+  PROFILE_TEMPLATES = officialBundles.PROFILE_TEMPLATES;
+}
+if (!PROFILE_TEMPLATES?.web) {
+  fail("Unable to resolve PROFILE_TEMPLATES.web from @deepseek-ai/dsh-official-bundles or @deepseek-ai/dsh-app-boot.");
+}
 
 // app-boot <= 0.1.5 projects bundle-carried packages into the profile with
 // `healProfilesModuleFallback`. 0.1.7 replaces it with `removeLinkProjections`,
@@ -183,91 +192,95 @@ function writeProfileCompat(dir, manifest) {
   }
 }
 
-// app-boot 0.1.7+ resolves a bundle entry from the profile directory. Baseline
-// bundles come from the installation anchor, but an out-of-tree bundle such as
-// dshmarket only exists in the runtime's node_modules, which is outside the
-// profile's parent walk. Expose it through the shared profiles/node_modules
-// directory the same way app-boot <= 0.1.5 did for the whole closure.
-function linkRuntimeBundle(bundleName) {
+// Earlier fnOS releases linked a bundled dshmarket into
+// $DSH_HOME/profiles/node_modules. Now that upstream DSH ships native plugin
+// management and custom plugin indexes, remove that legacy runtime symlink
+// while preserving any real user-installed package directory.
+function removeLegacySharedBundleLink(bundleName) {
   const segments = bundleName.split("/");
-  const source = path.join(runtimeDir, "node_modules", ...segments);
-  if (!fs.existsSync(source)) {
-    fail(`Runtime is missing bundled plugin ${bundleName}: ${source}`);
-  }
   const sharedModules = path.join(dshHome, "profiles", "node_modules");
   const target = path.join(sharedModules, ...segments);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-
-  let current = null;
-  try {
-    current = fs.readlinkSync(target);
-  } catch {
-    current = null;
-  }
-  if (current === source) return;
-
-  if (current !== null) {
-    fs.unlinkSync(target);
-  } else if (fs.existsSync(target)) {
-    // A real package directory installed by the user wins over our link.
-    return;
-  }
-  fs.symlinkSync(source, target, "dir");
-  log(`linked bundled plugin ${bundleName} into ${sharedModules}`);
-}
-
-// Older fnOS releases installed dshmarket (and briefly the gateway) with
-// `dsh plugin --profile web add`, which leaves a real copy inside the profile.
-// Node resolves that copy before the runtime, so a stale dshmarket would load
-// its old code against the new bundle patch. Remove it and use the bundled one.
-function removeStaleProfileCopy(profileDir, bundleName) {
-  const segments = bundleName.split("/");
-  const target = path.join(profileDir, "node_modules", ...segments);
-  const runtimeSource = path.join(runtimeDir, "node_modules", ...segments);
-
   let stat;
   try {
     stat = fs.lstatSync(target);
   } catch {
     return;
   }
-  if (stat.isSymbolicLink()) {
-    const link = fs.readlinkSync(target);
-    if (path.resolve(path.dirname(target), link) === runtimeSource) return;
+  if (!stat.isSymbolicLink()) return;
+  const linkTarget = path.resolve(path.dirname(target), fs.readlinkSync(target));
+  if (linkTarget.startsWith(path.join(runtimeDir, "node_modules"))) {
+    fs.unlinkSync(target);
+    log(`removed legacy bundled plugin symlink ${target}`);
+  }
+}
+
+// Older fnOS releases installed legacy gateway bundles into the profile with
+// `dsh plugin --profile web add`. Remove those stale copies while leaving
+// user-installed plugins untouched.
+function removeStaleProfileCopy(profileDir, bundleName) {
+  const segments = bundleName.split("/");
+  const target = path.join(profileDir, "node_modules", ...segments);
+  if (!fs.existsSync(target) && !(() => { try { fs.lstatSync(target); return true; } catch { return false; } })()) {
+    return;
   }
   fs.rmSync(target, { recursive: true, force: true });
   log(`removed stale profile copy of ${bundleName}: ${target}`);
 }
 
+// DSH 0.4.0 upgrades storages/workspace.json to version 3 in place, which
+// older DSH releases refuse to read. Preserve a one-time backup before boot.
+function backupLegacyStorages(home) {
+  const storagesDir = path.join(home, "storages");
+  const workspaceFile = path.join(storagesDir, "workspace.json");
+  if (!fs.existsSync(workspaceFile)) return;
+  try {
+    const data = readJson(workspaceFile);
+    if (typeof data?.version === "number" && data.version < 3) {
+      const existing = fs.readdirSync(home).filter((name) => name.startsWith("storages.pre-v3-backup-"));
+      if (existing.length === 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const backupDir = path.join(home, `storages.pre-v3-backup-${stamp}`);
+        fs.cpSync(storagesDir, backupDir, { recursive: true });
+        log(`backed up pre-v3 storages to ${backupDir}`);
+      }
+    }
+  } catch (error) {
+    log(`warning: could not inspect/backup storages before v3 migration: ${error.message}`);
+  }
+}
+
+backupLegacyStorages(dshHome);
+
 const profileDir = resolveProfileDir("web", dshHome);
 await migrateLegacyModuleLayout(profileDir, runtimePackage, dshHome);
 initProfileCompat(initProfile, profileDir, PROFILE_TEMPLATES.web);
 
-for (const legacyBundle of ["dshmarket", "@fnos/deepseek-harness-gateway", "@fnos/dsh-fnos-access"]) {
+for (const legacyBundle of ["@fnos/deepseek-harness-gateway", "@fnos/dsh-fnos-access"]) {
   removeStaleProfileCopy(profileDir, legacyBundle);
 }
+removeLegacySharedBundleLink("dshmarket");
 
 const manifestBefore = readProfileManifest("deepseek-harness-fnos", profileDir);
 const manifest = structuredClone(manifestBefore);
 manifest.dependencies ||= {};
-delete manifest.dependencies.dshmarket;
 delete manifest.dependencies["@fnos/deepseek-harness-gateway"];
 delete manifest.dependencies["@fnos/dsh-fnos-access"];
 
 manifest.dsh ||= {};
 manifest.dsh.profile ||= {};
+const hasUserInstalledDshmarket = Boolean(manifest.dependencies.dshmarket);
 const bundles = Array.isArray(manifest.dsh.profile.bundles)
   ? manifest.dsh.profile.bundles
   : [...PROFILE_TEMPLATES.web];
-manifest.dsh.profile.bundles = [
-  ...bundles.filter((name) => (
-    name !== "dshmarket"
-    && name !== "@fnos/deepseek-harness-gateway"
-    && name !== "@fnos/dsh-fnos-access"
-  )),
-  "dshmarket",
-];
-linkRuntimeBundle("dshmarket");
+manifest.dsh.profile.bundles = bundles.filter((name) => {
+  if (name === "@fnos/deepseek-harness-gateway" || name === "@fnos/dsh-fnos-access") {
+    return false;
+  }
+  if (name === "dshmarket" && !hasUserInstalledDshmarket) {
+    return false;
+  }
+  return true;
+});
 
 if (!sameJson(manifestBefore, manifest)) {
   writeProfileCompat(profileDir, manifest);

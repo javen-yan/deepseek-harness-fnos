@@ -43,7 +43,7 @@ jobs:
             dist/runtime/runtime-linux-*.tgz.sha256
 
   fpk:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     needs:
       - runtime
     steps:
