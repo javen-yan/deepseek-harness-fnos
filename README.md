@@ -139,7 +139,7 @@ This repository publishes itself from GitHub:
 4. Ubuntu downloads the runtime archives, runs official Linux `fnpack`, and builds x86/arm Full FPK files.
 5. The release uploads two recommended FPK files plus runtime debug assets.
 
-Upstream updates are handled by `Upstream Update PR`. It checks `npm view @deepseek-ai/dsh version` daily (and can also be triggered manually). When a newer `@deepseek-ai/dsh` exists, it updates `app/package.json`, regenerates `app/package-lock.json` inside `node:24-bookworm`, and runs the full `build-runtime.sh` smoke test inline. If validation passes and the repository secret `AUTO_MERGE_TOKEN` (a Fine-grained PAT with `Contents`, `Pull requests`, and `Workflows` write access) is configured, the workflow automatically squash-merges the PR on fixed branch `bot/update-runtime` into `main`, triggering `Tag Release` and `Release FPK`. If validation fails, auto-merge is blocked and the PR records the failure log for manual adaptation.
+Upstream updates are handled by `Upstream Update PR`. It checks `npm view @deepseek-ai/dsh version` daily (and can also be triggered manually). When a newer `@deepseek-ai/dsh` exists, it updates `app/package.json`, regenerates `app/package-lock.json` inside `node:24-bookworm`, and runs the full `build-runtime.sh` smoke test inline. If validation passes, it automatically squash-merges the PR on fixed branch `bot/update-runtime` into `main` using the default `GITHUB_TOKEN` (or optional `AUTO_MERGE_TOKEN` PAT) and dispatches `Tag Release` -> `Release FPK` with zero manual setup. If validation fails, auto-merge is blocked and the PR records the failure log for manual adaptation.
 
 ## Runtime Behavior
 

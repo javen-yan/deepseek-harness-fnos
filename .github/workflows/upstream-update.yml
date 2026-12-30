@@ -10,7 +10,7 @@ on:
         required: false
         type: string
       auto_merge:
-        description: "Automatically squash-merge into main when runtime smoke passes (requires AUTO_MERGE_TOKEN secret)."
+        description: "Automatically squash-merge into main and dispatch release when runtime smoke passes."
         required: false
         default: true
         type: boolean
@@ -145,22 +145,24 @@ jobs:
             dependencies
             automated
 
-      - name: Auto-merge validated PR
+      - name: Auto-merge validated PR and trigger release
         if: >-
           steps.versions.outputs.changed == 'true' &&
           steps.smoke.outputs.passed == 'true' &&
           steps.create-pull-request.outputs.pull-request-number != '' &&
           (github.event_name != 'workflow_dispatch' || inputs.auto_merge != false)
         env:
-          AUTO_MERGE_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || github.token }}
+          HAS_PAT: ${{ secrets.AUTO_MERGE_TOKEN != '' }}
           PR_NUMBER: ${{ steps.create-pull-request.outputs.pull-request-number }}
         run: |
           set -euo pipefail
-          if [ -z "$AUTO_MERGE_TOKEN" ]; then
-            echo "::notice::PR #$PR_NUMBER passed runtime smoke checks, but secrets.AUTO_MERGE_TOKEN is not configured; merge manually or add a Fine-grained PAT as AUTO_MERGE_TOKEN to enable zero-touch auto-merge."
-            exit 0
+          gh pr merge "$PR_NUMBER" --squash --delete-branch
+          if [ "$HAS_PAT" != "true" ]; then
+            # Merges performed with GITHUB_TOKEN do not trigger push-based
+            # workflows; explicitly dispatch Tag Release to chain Release FPK.
+            gh workflow run tag-release.yml --ref main
           fi
-          GH_TOKEN="$AUTO_MERGE_TOKEN" gh pr merge "$PR_NUMBER" --squash --delete-branch
 
       - name: Fail job when runtime smoke failed
         if: steps.versions.outputs.changed == 'true' && steps.smoke.outputs.passed != 'true'
