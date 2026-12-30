@@ -94,7 +94,7 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
     # copies of dsh-system-prompt and every new Session fails with
     # `agent-preset/invalid: persona ... section "deployment:persona-prefix"
     # is already registered`. Fail here instead of shipping that runtime.
-    for shared in dsh-system-prompt dsh-persona; do
+    for shared in dsh-system-prompt dsh-persona dsh-official-bundles; do
       if [ ! -d "node_modules/@deepseek-ai/$shared" ]; then
         echo "runtime tree is not hoisted: node_modules/@deepseek-ai/$shared is missing." >&2
         echo "DSH resolves two copies of the prompt registry and every new Session fails." >&2
@@ -136,7 +136,6 @@ assertFile(path.join(runtimeDir, "node_modules/@deepseek-ai/dsh-web-frontend/dis
 assertFile(resolveModule("@deepseek-ai/dsh-app-boot"), "DSH app boot");
 assertFile(path.join(runtimeDir, "node_modules/@fnos/dsh-fnos-access/lib/edge-proxy.cjs"), "fnOS access edge proxy");
 assertFile(path.join(runtimeDir, "node_modules/@fnos/dsh-fnos-access/lib/admin-auth.cjs"), "fnOS access admin auth");
-assertFile(path.join(runtimeDir, "node_modules/dshmarket/cordis.patch.yml"), "bundled dshmarket");
 assertFile(path.join(runtimeDir, "node_modules/pnpm/bin/pnpm.mjs"), "packaged pnpm");
 assertFile(path.join(runtimeDir, "node_modules/node-gyp/bin/node-gyp.js"), "packaged node-gyp");
 assertFile(path.join(runtimeDir, "node_modules/prebuild-install/bin.js"), "packaged prebuild-install");
@@ -170,7 +169,7 @@ NODE
     node node_modules/.bin/dsh web --host 127.0.0.1 --port 0 --no-open > /tmp/smoke.log 2>&1 &
     smoke_pid=$!
     for _ in $(seq 1 60); do grep -q "dsh web:" /tmp/smoke.log && break; sleep 1; done
-    if grep -qi "did not activate\|failed to import" /tmp/smoke.log; then
+    if grep -qiE "did not activate|failed to import|startup failed" /tmp/smoke.log; then
       cat /tmp/smoke.log >&2
       kill "$smoke_pid" 2>/dev/null || true
       exit 1

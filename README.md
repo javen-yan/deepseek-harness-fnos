@@ -8,10 +8,11 @@ Local page source: [`site/index.html`](site/index.html)
 
 Maintainer and publisher: [javen-yan](https://javen-yan.github.io/)
 
-Current recommended version: `0.2.1-rc.2-1`.
+Current recommended version: `0.4.0-rc.2-1`.
 
-Adapter notes for the upstream `0.2.x` changes (broken app-boot exports, browser
-launch token, plugin compatibility): [`docs/upstream-0.2-adaptation.md`](docs/upstream-0.2-adaptation.md).
+Adapter notes for upstream changes:
+- `0.2.x`: [`docs/upstream-0.2-adaptation.md`](docs/upstream-0.2-adaptation.md)
+- `0.4.x`: [`docs/upstream-0.4-adaptation.md`](docs/upstream-0.4-adaptation.md)
 
 The FPK is a full package: it embeds one Linux runtime archive for the target platform. During installation fnOS only verifies SHA256 and extracts that archive to `TRIM_APPDEST/runtime`.
 
@@ -70,8 +71,6 @@ TRIM_APPDEST/
         package.json
         lib/edge-proxy.cjs
         lib/admin-auth.cjs
-      dshmarket/
-        cordis.patch.yml
       node-pty native module
       @deepseek-ai/dsh-web-frontend/dist/index.html
       @deepseek-ai/dsh-app-boot/lib/index.js
@@ -137,14 +136,14 @@ This repository publishes itself from GitHub:
 1. Merging to `main` runs `Tag Release`, which creates `v<manifest version>` if it does not exist.
 2. The tag runs `Release FPK`.
 3. Ubuntu builds x64/arm64 runtime archives and checks their physical runtime gates.
-4. macOS downloads the runtime archives, runs official `fnpack`, and builds x86/arm Full FPK files.
+4. Ubuntu downloads the runtime archives, runs official Linux `fnpack`, and builds x86/arm Full FPK files.
 5. The release uploads two recommended FPK files plus runtime debug assets.
 
-Upstream updates are handled by `Upstream Update PR`. It checks `npm view @deepseek-ai/dsh version` and `npm view dshmarket version` daily and can also be triggered manually. When a newer upstream runtime package exists, it opens a PR that updates `app/package.json`, `app/package-lock.json`, and `manifest`, then closes the bot PRs it supersedes. Every such PR runs `Validate Runtime`, which builds the runtime and runs the same boot/token smoke test before a human merges it.
+Upstream updates are handled by `Upstream Update PR`. It checks `npm view @deepseek-ai/dsh version` daily (and can also be triggered manually). When a newer `@deepseek-ai/dsh` exists, it updates `app/package.json`, regenerates `app/package-lock.json` inside `node:24-bookworm`, and runs the full `build-runtime.sh` smoke test inline. If validation passes and the repository secret `AUTO_MERGE_TOKEN` (a Fine-grained PAT with `Contents`, `Pull requests`, and `Workflows` write access) is configured, the workflow automatically squash-merges the PR on fixed branch `bot/update-runtime` into `main`, triggering `Tag Release` and `Release FPK`. If validation fails, auto-merge is blocked and the PR records the failure log for manual adaptation.
 
 ## Runtime Behavior
 
-- fnOS dependency: `nodejs_v24`
+- fnOS dependency: `nodejs_v24` (requires Node.js `>= 24.22.3` or `>= 26.13.1` for DSH `0.2.3+` / `0.4.x`)
 - NAS build tools required for plugin native builds: `python3`, `make`, `gcc`, `g++`, and `pkg-config`
 - Harness bind: `127.0.0.1:3080`
 - Gateway entry: `http://<NAS_IP>:3081/`
@@ -191,17 +190,13 @@ the profile `.npmrc`, so pnpm, npm, node-gyp, and prebuild installers can use
 the same proxy configuration.
 
 Before DSH starts, `app/profile-bootstrap.mjs` initializes the official web
-profile with the DSH app-boot helpers, mounts the bundled `dshmarket` bundle,
-and removes legacy fnOS gateway/profile plugin entries. The bundled plugin
-market is not installed with `dsh plugin add` during startup; user-installed
-market plugins use the bundled pnpm and registry configuration.
-
-The bootstrap is version-adaptive: it uses `removeLinkProjections` on app-boot
-`0.1.7+`, `healProfilesModuleFallback` on `0.1.2–0.1.5`, and
-`writeProfileBundles` when the runtime provides it. Because `0.1.7+` resolves
-bundles from the profile instead of the installation closure, `dshmarket` is
-exposed through `$DSH_HOME/profiles/node_modules` with a symlink to the bundled
-copy. A real directory installed there by the user always wins.
+profile with the DSH app-boot helpers, backs up pre-v3 storages before 0.4.x
+migrations, removes legacy fnOS gateway and bundled `dshmarket` symlinks (while
+leaving any user-installed plugins untouched), and configures the profile's
+`.npmrc` and `pnpm-workspace.yaml`. Plugin discovery and installation are
+handled directly by upstream DSH's built-in plugin manager and custom plugin
+indexes (enable **Custom Plugin Indexes** under **Plugins -> Experimental** to
+add any format-1 index URL).
 
 Access is password based:
 

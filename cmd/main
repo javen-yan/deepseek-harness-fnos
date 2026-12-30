@@ -246,8 +246,8 @@ require_dependencies() {
     write_error "Node.js is unavailable. Install or enable the fnOS nodejs_v24 dependency."
     exit 1
   }
-  "$NODE_BIN" -e "const [major] = process.versions.node.split('.').map(Number); if (major < 24) process.exit(1)" >/dev/null 2>&1 || {
-    write_error "DeepSeek Harness requires Node.js 24+. Install or enable fnOS nodejs_v24."
+  "$NODE_BIN" -e "const [maj, min, pat] = process.versions.node.split('.').map(Number); const ok = (maj === 24 && (min > 22 || (min === 22 && pat >= 3))) || (maj === 26 && (min > 13 || (min === 13 && pat >= 1))) || maj > 26; if (!ok) process.exit(1)" >/dev/null 2>&1 || {
+    write_error "DeepSeek Harness requires Node.js >= 24.22.3 (or >= 26.13.1). Current: $("$NODE_BIN" -v 2>/dev/null || echo unknown). Upgrade fnOS nodejs_v24."
     exit 1
   }
   if [ ! -x "$DSH_BIN" ]; then
@@ -264,10 +264,6 @@ require_dependencies() {
   fi
   if [ ! -f "$ACCESS_PLUGIN_DIR/lib/edge-proxy.cjs" ] || [ ! -f "$ACCESS_PLUGIN_DIR/lib/admin-auth.cjs" ]; then
     write_error "DeepSeek Harness fnOS access package is missing. Reinstall the app and check $DATA_DIR/logs/install.log."
-    exit 1
-  fi
-  if [ ! -f "$RUNTIME_DIR/node_modules/dshmarket/cordis.patch.yml" ]; then
-    write_error "DeepSeek Harness runtime is missing dshmarket. Reinstall the app and check $DATA_DIR/logs/install.log."
     exit 1
   fi
   for tool in python3 make gcc g++ pkg-config; do
